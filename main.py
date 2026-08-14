@@ -276,12 +276,17 @@ async def sensor_task():
         # Get data from BMP280, if available
         if bmp:
             try:
+                bmp_temp = bmp.temperature
+                # The BMP280/BME280 compensation returns Pa; every other pressure
+                # sensor here reports hPa/mbar, so scale to match.
+                bmp_pres = bmp.pressure / 100
+
                 bmp_dict = {
-                    'bmp_temp' : bmp.temperature,
-                    'bmp_pres' : bmp.pressure,
+                    'bmp_temp' : bmp_temp,
+                    'bmp_pres' : bmp_pres,
                 }
 
-                csv_data += f"{bmp.temperature},{bmp.pressure},"
+                csv_data += f"{bmp_temp},{bmp_pres},"
 
                 packet_dict.update(bmp_dict)
             except:
@@ -313,7 +318,7 @@ async def sensor_task():
         if bme280:
             try:
                 bme280_temp = bme280.temperature
-                bme280_pres = bme280.pressure
+                bme280_pres = bme280.pressure / 100  # Pa -> hPa, as above
                 bme280_humi = bme280.humidity
 
                 packet_dict.update({

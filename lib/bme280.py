@@ -60,5 +60,5 @@ if __name__ == "__main__":
     sensor = BME280(i2c)
 
     while True:
-        print(f"Temp: {sensor.temperature:.2f} C  Press: {sensor.pressure:.2f} hPa  Humi: {sensor.humidity:.2f} %")
+        print(f"Temp: {sensor.temperature:.2f} C  Press: {sensor.pressure:.2f} Pa  Humi: {sensor.humidity:.2f} %")
         time.sleep_ms(500)
