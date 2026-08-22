@@ -227,7 +227,8 @@ async def sensor_task():
             debug = ~debug
 
         # Change power supply mode to reduce ripple
-        Pin('WL_GPIO1', Pin.OUT).on()
+        # NOTE: this has been moved to main() and is always on to reduce 2M RFI
+        # Pin('WL_GPIO1', Pin.OUT).on()
         
         # Get ADC values, scale as needed
         adc0 = get_adc(0) * adc0_scale + adc0_offset
@@ -379,7 +380,8 @@ async def sensor_task():
                 packet_dict.update({f'temp-{addr}' : temp})
 
         # Revert PSU mode to more efficient mode
-        Pin('WL_GPIO1', Pin.OUT).off()
+        # NOTE: must be left on to reduce 2M RFI
+        # Pin('WL_GPIO1', Pin.OUT).off()
         
         cbor_packet = build_packet(packet_dict)
 
@@ -590,6 +592,9 @@ async def main():
     global hdc302x
     global bme280
     global ow_roms
+
+    # Reduce 2M RFI by changing switching regulator mode to PWM instead of PFM
+    Pin('WL_GPIO1', Pin.OUT).on()
 
     print("Checking for I2C devices...")
     devices = i2c.scan()
