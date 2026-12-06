@@ -227,6 +227,31 @@ channel names and a per-channel `scale`/`offset` are set at the top of
 units — e.g. `scale = 0.003223` yields volts on J2 with `JP3` fitted. Defaults are `scale = 1`,
 `offset = 0`, which passes the raw count through unchanged.
 
+## Lift gas vent
+
+`vent_task()` vents lift gas to bring the balloon to float. Pressure altitude is computed
+from the Bosch sensor (BMP280/BME280/BME680) with the 1976 US Standard Atmosphere, and the
+ascent rate is a least-squares fit over the last 60 one-second samples.
+
+Once the balloon is above `vent_altitude_ft` (default 75000) and climbing faster than
+100 ft/min, it drives the valve open, holds it 5 s, drives it closed, then waits for a
+fresh 60 s measurement before deciding again. It keeps doing so whenever both conditions hold, so
+it will vent again if the balloon starts climbing later.
+
+The actuator is switched by two relays: **GP0** drives it open, **GP1** drives it closed,
+each energized for 4 s (the actuator travels in ~3 s). The valve is driven closed at boot,
+and again if the payload crashes; both relays are released when it stops. Each vent is logged as a
+`<payload_name>_VENT` packet and CSV row with the altitude (`alt`, ft) and ascent rate
+(`rate`, ft/min) that triggered it.
+
+To check out the actuator, use **Vent** and **Close** in the configurator. Over Bluetooth
+they write `vent` or `close` to the Nordic UART RX characteristic
+(`6e400002-b5a3-f393-e0a9-e50e24dcca9e`), which also works from nRF Connect's UART screen.
+Over serial they run `drive_valve()` from main.py through the REPL. Neither closes the valve
+on its own after Vent: press Close before launch. If both relays energize at boot, the
+buffers are active-low: set `_VALVE_INVERT = True`. If Vent closes the valve, swap
+`_VALVE_OPEN_PIN` and `_VALVE_CLOSE_PIN`.
+
 ## Data output
 
 **BLE** — CBOR-encoded packets, updated every `update_interval` ms (500 by default).
@@ -297,6 +322,7 @@ the SD logs, or format the card:
 |---|---|
 | `payload_name` | 1–32 bytes; the hint shows the advertised (first 8 bytes) form as you type |
 | `update_interval` | 50–60000 ms — left blank alongside a name, it writes the 500 ms default |
+| `vent_altitude_ft` | 1000–120000 ft — left blank, main.py's default (75000) applies |
 
 Writing interrupts the running payload with Ctrl-C, enters the raw REPL, writes the file,
 reads it back to verify, and soft-reboots. The bytes go over as hex and are rebuilt with

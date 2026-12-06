@@ -1,12 +1,13 @@
 import asyncio
 import os
 import json
+import math
 import aioble
 import bluetooth
 import cbor2
 import time
 from micropython import const
-from machine import Pin, ADC, mem32, RTC, I2C, SPI, unique_id
+from machine import Pin, Signal, ADC, mem32, RTC, I2C, SPI, unique_id
 import rp2
 import sdcard
 import vfs
@@ -45,6 +46,18 @@ adc2_offset = 0
 # BLE Update rate (in ms)
 update_interval = 500
 
+# Vent lift gas above this pressure altitude (US Standard Atmosphere), until ascent levels off
+vent_altitude_ft = 75000
+
+# Valve actuator relays: energize one to drive the valve open or closed
+_VALVE_OPEN_PIN = 0
+_VALVE_CLOSE_PIN = 1
+_VALVE_INVERT = True        # relay buffers are active-low
+_VALVE_TRAVEL_MS = 4000     # actuator takes ~3 s end to end
+_VENT_HOLD_MS = 5000
+_VENT_WINDOW_S = 60         # ascent rate is measured over this many 1 s samples
+_VENT_LEVEL_FPM = 100       # stop venting below this ascent rate
+
 # Max name length. 32 is reasonable, but when you actually configure the name, less is more. 
 _MAX_NAME_LEN = 32
 
@@ -61,7 +74,7 @@ def _truncate(name, limit):
 # missing, unreadable, or out of range falls back to the values above, so a bad config
 # can't stop the payload from booting.
 def _load_config():
-    global payload_name, update_interval
+    global payload_name, update_interval, vent_altitude_ft
 
     try:
         with open('config.json') as f:
@@ -90,6 +103,13 @@ def _load_config():
         else:
             print(f"update_interval {interval} out of range (50-60000) -- ignoring")
 
+    vent_alt = cfg.get('vent_altitude_ft')
+    if isinstance(vent_alt, int) and not isinstance(vent_alt, bool):
+        if 1000 <= vent_alt <= 120000:
+            vent_altitude_ft = vent_alt
+        else:
+            print(f"vent_altitude_ft {vent_alt} out of range (1000-120000) -- ignoring")
+
 _load_config()
 
 # If the name was never customized, append a silicon-derived suffix so multiple
@@ -103,13 +123,14 @@ def _silicon_suffix():
 if payload_name == "RAB_HAT":
     payload_name = f"RAB_{_silicon_suffix()}"
 
-print(f"Config: payload_name={payload_name} update_interval={update_interval}ms")
+print(f"Config: payload_name={payload_name} update_interval={update_interval}ms vent_altitude_ft={vent_altitude_ft}")
 
 _WENET_SERVICE_UUID = bluetooth.UUID('fb63feb8-31ad-451d-a587-9fc20f9c8add')
 _WENET_CHAR_UUID = bluetooth.UUID('3d235f0e-61f8-4455-89c6-2f7d73c33178')
 
 _NUS_SERVICE_UUID = bluetooth.UUID('6E400001-B5A3-F393-E0A9-E50E24DCCA9E')
 _NUS_TX_CHAR_UUID = bluetooth.UUID('6E400003-B5A3-F393-E0A9-E50E24DCCA9E')
+_NUS_RX_CHAR_UUID = bluetooth.UUID('6E400002-B5A3-F393-E0A9-E50E24DCCA9E')
 
 # How frequently to send advertising beacons.
 _ADV_INTERVAL_MS = 250_000
@@ -125,6 +146,10 @@ nus_service = aioble.Service(_NUS_SERVICE_UUID)
 nus_tx_characteristic = aioble.Characteristic(
     nus_service, _NUS_TX_CHAR_UUID, read=False, notify=True
 )
+# Accepts "vent" / "close" for preflight valve checkout
+nus_rx_characteristic = aioble.Characteristic(
+    nus_service, _NUS_RX_CHAR_UUID, write=True, write_no_response=True
+)
 
 aioble.register_services(temp_service, nus_service)
 
@@ -135,8 +160,11 @@ led = Pin('LED', Pin.OUT)
 ow = OneWire(Pin(21))
 ds = DS18X20(ow)
 ow_roms = []
+valve_open = Signal(Pin(_VALVE_OPEN_PIN, Pin.OUT, value=_VALVE_INVERT), invert=_VALVE_INVERT)
+valve_close = Signal(Pin(_VALVE_CLOSE_PIN, Pin.OUT, value=_VALVE_INVERT), invert=_VALVE_INVERT)
 
 sd_queue = []
+baro_hpa = None
 
 lsm = None
 lis = None
@@ -201,6 +229,7 @@ async def sensor_task():
     count = -1
     global debug
     global sd_queue
+    global baro_hpa
 
     task_update_interval = update_interval
 
@@ -290,6 +319,7 @@ async def sensor_task():
                 csv_data += f"{bmp_temp},{bmp_pres},"
 
                 packet_dict.update(bmp_dict)
+                baro_hpa = bmp_pres
             except:
                 print("BMP280 communications error!")
 
@@ -312,6 +342,7 @@ async def sensor_task():
                 csv_data += f"{bme_temp},{bme_pressure},{bme_humidity},"
 
                 packet_dict.update(bme_dict)
+                baro_hpa = bme_pressure
             except:
                 print("BME680 communications error!")
 
@@ -328,6 +359,7 @@ async def sensor_task():
                     'bme280_humi': bme280_humi,
                 })
                 csv_data += f"{bme280_temp},{bme280_pres},{bme280_humi},"
+                baro_hpa = bme280_pres
             except Exception as e:
                 print("BME280 communications error!")
                 print(e)
@@ -499,6 +531,97 @@ async def sensor_task_lsm6dso():
 
         update_at += update_interval
 
+# US Standard Atmosphere 1976 layers: base altitude (m), base temp (K), lapse rate (K/m), base pressure (hPa)
+_ATMOSPHERE = (
+    (47000, 270.65, 0, 1.109063),
+    (32000, 228.65, 0.0028, 8.680187),
+    (20000, 216.65, 0.001, 54.74889),
+    (11000, 216.65, 0, 226.3206),
+    (0, 288.15, -0.0065, 1013.25),
+)
+_GMR = 0.034163195  # g0 * M / R (K/m)
+
+def pressure_altitude_ft(p):
+    for hb, tb, lb, pb in _ATMOSPHERE:
+        if p <= pb:
+            break
+    if lb:
+        h = hb + tb / lb * ((p / pb) ** (-lb / _GMR) - 1)
+    else:
+        h = hb + tb / _GMR * math.log(pb / p)
+    return h / 0.3048
+
+# Least-squares slope of (ticks_ms, ft) samples, in ft/min
+def ascent_rate_fpm(samples):
+    t0 = samples[0][0]
+    ts = [time.ticks_diff(t, t0) / 60000 for t, _ in samples]
+    alts = [a for _, a in samples]
+    tm = sum(ts) / len(ts)
+    am = sum(alts) / len(alts)
+    num = sum((t - tm) * (a - am) for t, a in zip(ts, alts))
+    den = sum((t - tm) ** 2 for t in ts)
+    return num / den
+
+async def drive_valve(pin):
+    valve_open.off()
+    valve_close.off()
+    pin.on()
+    await asyncio.sleep_ms(_VALVE_TRAVEL_MS)
+    pin.off()
+
+async def valve_cmd_task():
+    while True:
+        await nus_rx_characteristic.written()
+        cmd = nus_rx_characteristic.read().strip().lower()
+        print(f"BLE valve command: {cmd}")
+        if cmd == b'vent':
+            await drive_valve(valve_open)
+        elif cmd == b'close':
+            await drive_valve(valve_close)
+
+async def vent_task():
+    sensor_name = 'VENT'
+    count = 0
+
+    # Close in case we rebooted with the valve open
+    await drive_valve(valve_close)
+
+    samples = []
+    while True:
+        await asyncio.sleep(1)
+        if baro_hpa is None or baro_hpa <= 0:
+            continue
+
+        samples.append((time.ticks_ms(), pressure_altitude_ft(baro_hpa)))
+        if len(samples) > _VENT_WINDOW_S:
+            samples.pop(0)
+        if len(samples) < _VENT_WINDOW_S:
+            continue
+
+        alt = int(samples[-1][1])
+        rate = int(ascent_rate_fpm(samples))
+        if alt < vent_altitude_ft or rate < _VENT_LEVEL_FPM:
+            continue
+
+        count += 1
+        timestamp_iso, timestamp_csv = get_timestamp()
+        vent_id = payload_name + '_' + sensor_name
+        nus_tx_characteristic.write(build_packet({
+            'time': timestamp_iso,
+            'id': vent_id,
+            'count': count,
+            'alt': alt,
+            'rate': rate,
+        }), send_update=True)
+        csv_data = f"{timestamp_csv},{vent_id},{count},{alt},{rate}"
+        print(csv_data)
+        sd_queue.append((vent_id, csv_data + '\n'))
+
+        await drive_valve(valve_open)
+        await asyncio.sleep_ms(_VENT_HOLD_MS)
+        await drive_valve(valve_close)
+        samples.clear()
+
 # Serially wait for connections. Don't advertise while a central is
 # connected.
 async def peripheral_task():
@@ -655,6 +778,8 @@ async def main():
     task_list.append(asyncio.create_task(sensor_task()))
     task_list.append(asyncio.create_task(peripheral_task()))
     task_list.append(asyncio.create_task(sd_write_task()))
+    task_list.append(asyncio.create_task(vent_task()))
+    task_list.append(asyncio.create_task(valve_cmd_task()))
     if lsm:
         task_list.append(asyncio.create_task(sensor_task_lsm6dso()))
 
@@ -662,6 +787,14 @@ async def main():
 
 try:
     asyncio.run(main())
+except Exception:
+    # Crashed: close the valve. Ctrl-C (KeyboardInterrupt) skips this so the REPL stays responsive.
+    valve_open.off()
+    valve_close.on()
+    time.sleep_ms(_VALVE_TRAVEL_MS)
+    raise
 finally:
+    valve_open.off()
+    valve_close.off()
     asyncio.new_event_loop()
     bluetooth.BLE().active(False)

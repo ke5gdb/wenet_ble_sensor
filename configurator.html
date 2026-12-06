@@ -233,6 +233,11 @@
       <input type="number" id="cfgInterval" min="50" max="60000" step="10" placeholder="500">
       <span class="hint" id="intervalHint">50–60000 ms</span>
     </div>
+    <div class="field">
+      <label for="cfgVentAlt">vent_altitude_ft</label>
+      <input type="number" id="cfgVentAlt" min="1000" max="120000" step="1000" placeholder="75000">
+      <span class="hint">1000–120000 ft, blank for the main.py default</span>
+    </div>
   </div>
   <div class="row" style="margin-top:0.875rem">
     <button id="cfgRead" disabled>Read from device</button>
@@ -243,7 +248,19 @@
     </span>
   </div>
   <div class="meter-note" style="margin-top:0.75rem">
-    <strong>Sync RTC</strong> sets the battery-backed PCF8523 from this computer's clock in UTC. 
+    <strong>Sync RTC</strong> sets the battery-backed PCF8523 from this computer's clock in UTC.
+  </div>
+</div>
+
+<!-- -------------------------------------------------------------------- valve -->
+<div class="card">
+  <h2>Vent valve</h2>
+  <div class="row">
+    <button id="valveOpen" disabled>Vent</button>
+    <button id="valveClose" disabled>Close</button>
+    <span class="muted" style="font-size:0.8125rem">
+      Bluetooth: the payload keeps running. Serial: Vent stops the payload and leaves the valve open; Close closes it and soft-reboots.
+    </span>
   </div>
 </div>
 
@@ -331,6 +348,7 @@
 const WENET_SERVICE = 'fb63feb8-31ad-451d-a587-9fc20f9c8add';
 const NUS_SERVICE   = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const NUS_TX_CHAR   = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_RX_CHAR   = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 
 const PACKET_LIMIT = 254;   // build_packet() assert
 const PACKET_WARN  = 228;   // build_packet() warning
@@ -484,6 +502,8 @@ const UNITS = {
   a_x: ['m/s²', 'LSM6DSOX'], a_y: ['m/s²', 'LSM6DSOX'], a_z: ['m/s²', 'LSM6DSOX'],
   g_x: ['°/s', 'LSM6DSOX'], g_y: ['°/s', 'LSM6DSOX'], g_z: ['°/s', 'LSM6DSOX'],
   imu_temp: ['°C', 'LSM6DSOX'], fall_cnt: ['', 'LSM6DSOX free-fall events'],
+  alt: ['ft', 'Pressure altitude when the vent opened'],
+  rate: ['ft/min', 'Ascent rate when the vent opened'],
 };
 function meta(k) {
   if (UNITS[k]) return UNITS[k];
@@ -842,6 +862,7 @@ function setConn(kind, text) {
   $('cfgRead').disabled = !serial;
   $('cfgWrite').disabled = !serial;
   $('rtcSync').disabled = !serial;
+  $('valveOpen').disabled = $('valveClose').disabled = !valveReady();
   $('sdFormat').disabled = !serial;
   $('sdList').disabled = !serial;
   // Per-file Download buttons belong to a list that may be stale on a new connection.
@@ -852,7 +873,7 @@ function setConn(kind, text) {
 }
 
 /* ============================= Bluetooth ============================= */
-let bleDevice = null;
+let bleDevice = null, bleRx = null;
 
 async function connectBle() {
   try {
@@ -868,6 +889,8 @@ async function connectBle() {
     const server = await bleDevice.gatt.connect();
     const svc = await server.getPrimaryService(NUS_SERVICE);
     const ch = await svc.getCharacteristic(NUS_TX_CHAR);
+    // Older firmware has no RX characteristic; the valve buttons stay disabled then.
+    bleRx = await svc.getCharacteristic(NUS_RX_CHAR).catch(() => null);
     await ch.startNotifications();
     ch.addEventListener('characteristicvaluechanged', (e) => {
       const dv = e.target.value;
@@ -943,6 +966,7 @@ async function readSerialLoop() {
 const CSV_HEADS = {
   ENV: ['time', 'id', 'count', 'v_in', 'pi_temp', 'adc0', 'adc1', 'adc2'],
   LSM6DSOX: ['time', 'id', 'count', 'a_x', 'a_y', 'a_z', 'g_x', 'g_y', 'g_z', 'fall_cnt', 'imu_temp'],
+  VENT: ['time', 'id', 'count', 'alt', 'rate'],
 };
 
 /* sensor_task() appends one block of columns per detected sensor, in this order,
@@ -1106,13 +1130,14 @@ async function readConfig() {
     if (err) log(`Device stderr: ${err}`, 'err');
     if (out.includes('__MISSING__')) {
       log('No config.json on the device — it is running the defaults in main.py.');
-      $('cfgName').value = ''; $('cfgInterval').value = '';
+      $('cfgName').value = ''; $('cfgInterval').value = ''; $('cfgVentAlt').value = '';
       validateName();
     } else {
       log(`config.json: ${out}`, 'rx');
       const cfg = JSON.parse(out);
       if (typeof cfg.payload_name === 'string') $('cfgName').value = cfg.payload_name;
       if (Number.isFinite(cfg.update_interval)) $('cfgInterval').value = cfg.update_interval;
+      $('cfgVentAlt').value = Number.isFinite(cfg.vent_altitude_ft) ? cfg.vent_altitude_ft : '';
       validateName();
       log('Config loaded into the form.');
     }
@@ -1131,6 +1156,12 @@ async function readConfig() {
 async function writeConfig() {
   const name = $('cfgName').value.trim();
   const rawInterval = $('cfgInterval').value.trim();
+  const rawVentAlt = $('cfgVentAlt').value.trim();
+  const ventAlt = rawVentAlt ? Number(rawVentAlt) : null;
+  if (ventAlt !== null && !(Number.isInteger(ventAlt) && ventAlt >= 1000 && ventAlt <= 120000)) {
+    log('vent_altitude_ft must be an integer from 1000 to 120000.', 'err');
+    return;
+  }
   if (name && utf8len(name) > MAX_NAME_LEN) {
     log(`payload_name must be ${MAX_NAME_LEN} bytes or fewer — main.py truncates anything longer.`, 'err');
     return;
@@ -1142,7 +1173,7 @@ async function writeConfig() {
   // the default rather than refusing — config.json always pins both keys.
   let interval;
   if (!rawInterval) {
-    if (!name) { log('Nothing to write — enter a payload_name, an update_interval, or both.', 'err'); return; }
+    if (!name && ventAlt === null) { log('Nothing to write — enter a payload_name, an update_interval, or a vent_altitude_ft.', 'err'); return; }
     interval = DEFAULT_INTERVAL;
     $('cfgInterval').value = String(interval);
     log(`No update_interval entered — using the ${DEFAULT_INTERVAL} ms default.`);
@@ -1156,6 +1187,7 @@ async function writeConfig() {
   const cfg = {};
   if (name) cfg.payload_name = name;
   cfg.update_interval = interval;
+  if (ventAlt !== null) cfg.vent_altitude_ft = ventAlt;
   const json = JSON.stringify(cfg);
 
   // Ship the bytes as hex so no quoting or newline can corrupt the paste.
@@ -1257,6 +1289,49 @@ async function syncRtc() {
     }
     $('rtcSync').disabled = state.transport !== 'serial';
   }
+}
+
+/* Over BLE, writes the command to the NUS RX characteristic and the payload keeps running.
+   Over serial, runs main.py's own drive_valve() so pins, polarity and travel time match flight. */
+async function driveValve(open) {
+  if (state.transport === 'ble') {
+    try {
+      await bleRx.writeValueWithResponse(new TextEncoder().encode(open ? 'vent' : 'close'));
+      log(`Sent "${open ? 'vent' : 'close'}" — the actuator runs for 4 s.`, 'tx');
+    } catch (e) {
+      log(`Valve command failed: ${e.message}`, 'err');
+    }
+    return;
+  }
+  $('valveOpen').disabled = $('valveClose').disabled = true;
+  try {
+    log(`Driving the valve ${open ? 'open' : 'closed'}…`, 'tx');
+    const { out, err } = await replExec(
+      `asyncio.run(drive_valve(${open ? 'valve_open' : 'valve_close'}))\n` +
+      "print('__VALVE__')\n",
+      { timeoutMs: 15000 }
+    );
+    if (err) log(`Device stderr: ${err}${err.includes('NameError') ? ' — upload the current main.py.' : ''}`, 'err');
+    else if (!out.includes('__VALVE__')) log(`Unexpected reply: ${out}`, 'err');
+    else if (open) log('Valve open. The payload is stopped until you press Close.', 'rx');
+    else log('Valve closed.', 'rx');
+  } catch (e) {
+    log(`Valve drive failed: ${e.message}`, 'err');
+  } finally {
+    if (!open) {
+      try {
+        await softReboot();
+        log('Soft reboot sent — the payload drives the valve closed again on boot.');
+      } catch (e) {
+        log(`Could not restart the payload: ${e.message}. Power-cycle the board.`, 'err');
+      }
+    }
+    $('valveOpen').disabled = $('valveClose').disabled = !valveReady();
+  }
+}
+
+function valveReady() {
+  return state.transport === 'serial' || (state.transport === 'ble' && !!bleRx);
 }
 
 /* =========================== SD card export =========================
@@ -1422,9 +1497,7 @@ function withHeader(name, bytes) {
 
   const base = name.replace(/\.csv$/i, '');
   const kind = base.slice(base.lastIndexOf('_') + 1);
-  const head = kind === 'LSM6DSOX'
-    ? CSV_HEADS.LSM6DSOX
-    : CSV_HEADS.ENV.concat(optionalFields());
+  const head = (kind !== 'ENV' && CSV_HEADS[kind]) || CSV_HEADS.ENV.concat(optionalFields());
 
   if (cols.length !== head.length) {
     log(`${name}: ${cols.length} columns but ${head.length} known names — saved without a header row.`);
@@ -1563,7 +1636,7 @@ async function disconnect() {
   try { writer && writer.releaseLock(); } catch {}
   try { port && await port.close(); } catch {}
   try { bleDevice && bleDevice.gatt.connected && bleDevice.gatt.disconnect(); } catch {}
-  port = reader = writer = bleDevice = null;
+  port = reader = writer = bleDevice = bleRx = null;
   state.transport = null;
   setConn(null, 'Not connected');
   log('Disconnected.');
@@ -1607,6 +1680,8 @@ $('dcBtn').onclick = disconnect;
 $('cfgRead').onclick = readConfig;
 $('cfgWrite').onclick = writeConfig;
 $('rtcSync').onclick = syncRtc;
+$('valveOpen').onclick = () => driveValve(true);
+$('valveClose').onclick = () => driveValve(false);
 $('sdFormat').onclick = formatSd;
 $('sdList').onclick = listSdLogs;
 $('cfgName').oninput = validateName;
